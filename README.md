@@ -59,3 +59,7 @@ You can find a reference for the required data format here:
 
 ## License
 [MIT License](LICENSE)
+
+## にほんご
+サンプルデータとして上記新幹線のほか、[京急蒲田駅2階・3階のデータ](https://gist.githubusercontent.com/tc5206/b9ac50e492627d2780022743a50f4794/raw/745a535f2897bd2c698916ded676f9c8723030fd/keikyukamata_20251213.md)も用意しました。<br>
+日本語パック導入済みでも印旛日本医大の「旛」などが表示されないと思います。カスタムフォントを導入するなどの対応は各自でお願いします。
