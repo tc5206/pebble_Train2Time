@@ -61,5 +61,5 @@ You can find a reference for the required data format here:
 [MIT License](LICENSE)
 
 ## にほんご
-サンプルデータとして上記新幹線のほか、[京急蒲田駅2階・3階のデータ](https://gist.githubusercontent.com/tc5206/b9ac50e492627d2780022743a50f4794/raw/745a535f2897bd2c698916ded676f9c8723030fd/keikyukamata_20251213.md)も用意しました。<br>
+サンプルデータとして上記新幹線のほか、[京急蒲田駅2階・3階のデータ](https://gist.githubusercontent.com/tc5206/b9ac50e492627d2780022743a50f4794/raw/572d6af05d532c8bce915b8cdccb3b5a9cc3dbc2/keikyukamata_2_20251213.md)と[京急蒲田駅方向別のデータ](https://gist.githubusercontent.com/tc5206/dab74fa1da28469db4da03eea116151b/raw/9a4eb32a6ccc55932d7ad8203aa615b05d92667a/keikyukamata_1_20251213.md)を用意しました。<br>
 日本語パック導入済みでも印旛日本医大の「旛」などが表示されないと思います。カスタムフォントを導入するなどの対応は各自でお願いします。
