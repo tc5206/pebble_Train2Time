@@ -1,7 +1,7 @@
 {
     "author": "Parsley_fz8",
     "dependencies": {
-        "@rebble/clay": "^1.0.8"
+        "@rebble/clay": "^1.1.0"
     },
     "keywords": [],
     "name": "train2time",
@@ -11,6 +11,7 @@
         ],
         "displayName": "Train 2 Time",
         "enableMultiJS": true,
+        "manifestVersion": 2,
         "messageKeys": [
             "KEY_STATION",
             "KEY_DEST",
@@ -42,6 +43,12 @@
         "resources": {
             "media": [
                 {
+                    "file": "images/IMAGE_ICON_1",
+                    "name": "IMAGE_ICON_1",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
                     "file": "images/IMAGE_ICON_8",
                     "name": "IMAGE_ICON_8",
                     "targetPlatforms": null,
@@ -50,12 +57,6 @@
                 {
                     "file": "images/IMAGE_ICON_9",
                     "name": "IMAGE_ICON_9",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/IMAGE_ICON_1",
-                    "name": "IMAGE_ICON_1",
                     "targetPlatforms": null,
                     "type": "bitmap"
                 },
@@ -86,13 +87,6 @@
                 {
                     "file": "images/IMAGE_ICON_14",
                     "name": "IMAGE_ICON_14",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/IMAGE_ICON_0",
-                    "menuIcon": true,
-                    "name": "IMAGE_ICON_0",
                     "targetPlatforms": null,
                     "type": "bitmap"
                 },
@@ -137,6 +131,13 @@
                     "name": "IMAGE_ICON_7",
                     "targetPlatforms": null,
                     "type": "bitmap"
+                },
+                {
+                    "file": "images/IMAGE_ICON_0",
+                    "menuIcon": true,
+                    "name": "IMAGE_ICON_0",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
                 }
             ]
         },
@@ -150,10 +151,14 @@
             "gabbro",
             "flint"
         ],
+        "usesPermissions": [
+            "Internet",
+            "Timeline"
+        ],
         "uuid": "0fcf7377-3684-472c-9363-1579aca27479",
         "watchapp": {
             "watchface": false
         }
     },
-    "version": "2.20.0"
+    "version": "2.21.0"
 }
