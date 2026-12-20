@@ -9,16 +9,31 @@ var isHoliday = false;
 var specialDates = [];
 var specialSaturdays = [];
 
-Pebble.addEventListener('ready', function(e) { fetchTrainData(); });
+// State for keeping the displayed list fresh while the app stays open.
+var lastRange = 30;
+var lastMaxTrains = 15;
+var parsedServiceDate = null;
+var userBrowsed = false;
+var fetchGeneration = 0;
+var refreshTimer = null;
+
+Pebble.addEventListener('ready', function(e) {
+  fetchTrainData(true);
+  if (!refreshTimer && typeof setInterval !== 'undefined') {
+    // Re-window the already-fetched data (no network) so trains beyond the
+    // initial range/max appear and a departed train advances automatically.
+    refreshTimer = setInterval(refreshWindows, 30000);
+  }
+});
 
 Pebble.addEventListener('webviewclosed', function(e) {
   console.log('Webview closed. Reloading settings and data...');
-  fetchTrainData();
+  fetchTrainData(true);
 });
 
 Pebble.addEventListener('appmessage', function(e) {
   var payload = e.payload;
-  
+
   var toggleUrlKey   = (typeof messageKeys !== 'undefined') ? messageKeys.REQUEST_TOGGLE_URL : 'REQUEST_TOGGLE_URL';
   var nextKey        = (typeof messageKeys !== 'undefined') ? messageKeys.KEY_REQUEST_NEXT   : 'KEY_REQUEST_NEXT';
   var prevKey        = (typeof messageKeys !== 'undefined') ? messageKeys.KEY_REQUEST_PREV   : 'KEY_REQUEST_PREV';
@@ -33,10 +48,11 @@ Pebble.addEventListener('appmessage', function(e) {
   if (payload[toggleUrlKey] !== undefined || payload.REQUEST_TOGGLE_URL !== undefined) {
     var settings = JSON.parse(localStorage.getItem('clay-settings') || '{}');
     var currentUrlIdx = parseInt(settings.KEY_URL_INDEX || '0');
-    
+    if (isNaN(currentUrlIdx) || currentUrlIdx < 0 || currentUrlIdx > 4) currentUrlIdx = 0;
+
     var nextUrlIdx = currentUrlIdx;
     var foundValidUrl = false;
-    
+
     for (var i = 1; i <= 5; i++) {
       var checkIdx = (currentUrlIdx + i) % 5;
       var checkUrl = settings['KEY_URL_' + checkIdx];
@@ -46,43 +62,83 @@ Pebble.addEventListener('appmessage', function(e) {
         break;
       }
     }
-    
+
     if (!foundValidUrl) {
-      nextUrlIdx = currentUrlIdx;
+      sendError('No URL set', 'Open settings');
+      return;
     }
-    
+
     settings.KEY_URL_INDEX = String(nextUrlIdx);
     localStorage.setItem('clay-settings', JSON.stringify(settings));
-    
+
     currentStationIdx = 0;
     currentTrainIdx = 0;
-    
+    userBrowsed = false;
+
     getMainTimetable();
     return;
   }
-
-  if (!stations || stations.length === 0) return;
 
   var isNext   = (payload[nextKey] !== undefined)   || (payload.KEY_REQUEST_NEXT !== undefined);
   var isPrev   = (payload[prevKey] !== undefined)   || (payload.KEY_REQUEST_PREV !== undefined);
   var isSwitch = (payload[switchKey] !== undefined) || (payload.KEY_REQUEST_SWITCH !== undefined);
 
+  if (!stations || stations.length === 0) {
+    // In an error / no-data state any button retries the fetch.
+    if (isNext || isPrev || isSwitch) fetchTrainData(true);
+    return;
+  }
+  clampIndices();
+
   if (isNext) {
     if (currentTrainIdx < stations[currentStationIdx].trains.length - 1) {
       currentTrainIdx++;
+      userBrowsed = true;
       sendToPebble();
     }
   } else if (isPrev) {
     if (currentTrainIdx > 0) {
       currentTrainIdx--;
+      userBrowsed = true;
       sendToPebble();
     }
   } else if (isSwitch) {
     currentStationIdx = (currentStationIdx + 1) % stations.length;
+    userBrowsed = false;
     findNearestTrain();
     sendToPebble();
   }
 });
+
+function clampIndices() {
+  if (currentStationIdx < 0) currentStationIdx = 0;
+  if (currentStationIdx >= stations.length) currentStationIdx = stations.length - 1;
+  var trains = (stations[currentStationIdx] && stations[currentStationIdx].trains) || [];
+  if (currentTrainIdx < 0) currentTrainIdx = 0;
+  if (currentTrainIdx >= trains.length) currentTrainIdx = Math.max(0, trains.length - 1);
+}
+
+function currentTrain() {
+  var st = stations[currentStationIdx];
+  if (!st || !st.trains || st.trains.length === 0) return null;
+  return st.trains[currentTrainIdx] || null;
+}
+
+function trainKey(train) {
+  if (!train) return '';
+  return train.hour + ':' + train.min + '|' + train.dest + '|' + train.type;
+}
+
+// Minutes/seconds on the 04:00-based service day (04:00 = 240, 27:59 = 1679).
+function serviceNow() {
+  var now = new Date();
+  var hour = now.getHours();
+  if (hour < 4) hour += 24;
+  return {
+    totalMin: hour * 60 + now.getMinutes(),
+    totalSec: hour * 3600 + now.getMinutes() * 60 + now.getSeconds()
+  };
+}
 
 function addTrainToTimeline() {
   var st = stations[currentStationIdx];
@@ -97,11 +153,7 @@ function addTrainToTimeline() {
   }
 
   var now = new Date();
-  var targetDate = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate()
-  );
+  var targetDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
   if (now.getHours() >= 4 && train.hour >= 24) {
     targetDate.setDate(targetDate.getDate() + 1);
@@ -110,22 +162,37 @@ function addTrainToTimeline() {
   var actualHour = train.hour % 24;
   targetDate.setHours(actualHour, train.min, 0, 0);
 
+  if (targetDate.getTime() <= now.getTime()) {
+    // Already departed: do not create a pin in the past.
+    sendTimelineResult(2);
+    return;
+  }
+
   var typeText = train.type || "";
   var destText = train.dest || "";
-  var title = (typeText + " " + destText).trim();
-  if (!title) title = st.name || "Train";
+  var timeText = ("0" + actualHour).slice(-2) + ":" + ("0" + train.min).slice(-2);
+  var title = (timeText + " " + (st.name || "Train")).trim();
+  var subtitle = (typeText + " " + destText).trim();
 
   var rawNote = train.note1 || "";
   var noteText = rawNote.replace(/\\n|\n/g, ' ').trim();
+  if (noteText) subtitle = subtitle ? subtitle + " / " + noteText : noteText;
 
-  var pinId = "train2time-" + Date.now();
+  // Deterministic ID: holding the button again updates the same pin
+  // instead of creating duplicates.
+  var pinSeed = (st.name || "") + "|" + targetDate.toISOString() + "|" + destText + "|" + typeText;
+  var hash = 5381;
+  for (var i = 0; i < pinSeed.length; i++) {
+    hash = ((hash << 5) + hash + pinSeed.charCodeAt(i)) >>> 0;
+  }
+  var pinId = "train2time-" + hash.toString(16);
   var pin = {
     "id": pinId,
     "time": targetDate.toISOString(),
     "layout": {
       "type": "genericPin",
       "title": title,
-      "subtitle": noteText,
+      "subtitle": subtitle,
       "tinyIcon": "system://images/NOTIFICATION_LIGHTHOUSE"
     }
   };
@@ -136,11 +203,7 @@ function addTrainToTimeline() {
     xhr.setRequestHeader("Content-Type", "application/json");
     xhr.setRequestHeader("X-User-Token", token);
     xhr.onload = function() {
-      if (xhr.status === 200) {
-        sendTimelineResult(1);
-      } else {
-        sendTimelineResult(0);
-      }
+      sendTimelineResult(xhr.status === 200 ? 1 : 0);
     };
     xhr.onerror = function() {
       sendTimelineResult(0);
@@ -158,7 +221,12 @@ function sendTimelineResult(status) {
   Pebble.sendAppMessage(dict, function(e) {}, function(e) {});
 }
 
-function fetchTrainData() {
+function fetchTrainData(resetSelection) {
+  if (resetSelection) {
+    currentStationIdx = 0;
+    currentTrainIdx = 0;
+    userBrowsed = false;
+  }
   var settings = JSON.parse(localStorage.getItem('clay-settings') || '{}');
   var useHolidayApi = (settings.KEY_HOLIDAY_CONFIG === "1");
 
@@ -167,9 +235,13 @@ function fetchTrainData() {
     var xhrH = new XMLHttpRequest();
     xhrH.open("GET", holidayApiUrl, true);
     xhrH.onload = function() {
-      if (xhrH.status === 200) {
-        var holidays = JSON.parse(xhrH.responseText);
-        isHoliday = !!holidays[getTodayString()];
+      try {
+        if (xhrH.status === 200) {
+          var holidays = JSON.parse(xhrH.responseText);
+          isHoliday = !!holidays[getTodayString()];
+        }
+      } catch (err) {
+        console.log('Holiday API parse failed: ' + err);
       }
       getMainTimetable();
     };
@@ -191,69 +263,145 @@ function getMainTimetable() {
   var settings = JSON.parse(localStorage.getItem('clay-settings') || '{}');
   var index = settings.KEY_URL_INDEX || '0';
   var url = settings['KEY_URL_' + index] || '';
-  if (!url) return;
+  var generation = ++fetchGeneration;
+
+  if (!url || url.trim() === '') {
+    stations = [];
+    parsedServiceDate = null;
+    sendError('No URL set', 'Open settings');
+    return;
+  }
 
   var xhr = new XMLHttpRequest();
   xhr.open("GET", url, true);
   xhr.onload = function() {
+    if (generation !== fetchGeneration) return; // superseded by a newer fetch
     if (xhr.status === 200) {
       var range = parseInt(settings.KEY_RANGE) || 30;
-      parseMarkdown(xhr.responseText, range, settings); 
+      parseMarkdown(xhr.responseText, range, settings);
+      if (!stations || stations.length === 0) {
+        parsedServiceDate = null;
+        sendError('No stations', 'Check timetable data');
+        return;
+      }
+      clampIndices();
+      userBrowsed = false;
       findNearestTrain();
       sendToPebble();
+    } else {
+      stations = [];
+      parsedServiceDate = null;
+      sendError('Fetch failed', 'HTTP ' + xhr.status);
     }
   };
   xhr.onerror = function() {
+    if (generation !== fetchGeneration) return;
     console.log("Timetable fetch failed");
+    stations = [];
+    parsedServiceDate = null;
+    sendError('Fetch failed', 'Network error');
   };
   xhr.send();
 }
 
+// KEY_HOUR -2 marks an error state on the watch (distinct from -1: no trains).
+function sendError(title, note) {
+  var dict = {
+    'KEY_STATION': 'Train 2 Time',
+    'KEY_ICON': 15,
+    'KEY_DEST': title,
+    'KEY_HOUR': -2,
+    'KEY_MIN': 0,
+    'KEY_NOTE1': note || '',
+    'KEY_TYPE_TEXT': '',
+    'KEY_TYPE_COLOR': 0x000000,
+    'KEY_TYPE_BG_COLOR': 0xFFFFFF
+  };
+  Pebble.sendAppMessage(dict, function(e) {}, function(e) {});
+}
+
+function parseDateList(text) {
+  return text.split(',')
+    .map(function(d) { return d.trim(); })
+    .filter(function(d) { return /^\d{4}-\d{2}-\d{2}$/.test(d); });
+}
+
+// Returns a 0xRRGGBB number, or null when the text is not a hex color.
+function parseHexColor(text) {
+  if (typeof text !== 'string') return null;
+  var m = text.trim().match(/^(?:#|0x)?([0-9a-fA-F]{6})$/);
+  if (!m) return null;
+  return parseInt(m[1], 16);
+}
+
 function parseMarkdown(text, range, settings) {
-  var lines = text.split('\n');
+  settings = settings || {};
+  lastRange = range || 30;
+  lastMaxTrains = parseInt(settings.KEY_MAX_TRAINS) || 15;
+
+  var lines = String(text || '').split('\n');
   stations = [];
   specialDates = []; specialSaturdays = [];
   var currentStation = null;
   var currentMode = "";
-  var currentHighlightColor = null;
 
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i].trim();
-    if (line.indexOf('//') !== -1) line = line.split('//')[0].trim();
+    // Comment lines, and trailing comments preceded by a space. A '//'
+    // inside a value (e.g. a URL in the note) is kept.
+    if (line.indexOf('//') === 0) continue;
+    var commentIdx = line.indexOf(' //');
+    if (commentIdx !== -1) line = line.substring(0, commentIdx).trim();
     if (!line) continue;
 
-    if (line.indexOf('@HOLIDAY:') === 0) {
-      specialDates = specialDates.concat(line.replace('@HOLIDAY:', '').split(','));
+    if (line.indexOf('@HOLIDAY:') === 0 || line.indexOf('@HOLIDAYDAY:') === 0) {
+      // @HOLIDAYDAY is accepted as an alias: it appeared in the store
+      // description sample, so data copied from there keeps working.
+      specialDates = specialDates.concat(parseDateList(line.substring(line.indexOf(':') + 1)));
     } else if (line.indexOf('@SATURDAY:') === 0) {
-      specialSaturdays = specialSaturdays.concat(line.replace('@SATURDAY:', '').split(','));
+      specialSaturdays = specialSaturdays.concat(parseDateList(line.substring(line.indexOf(':') + 1)));
+    } else if (line.indexOf('### ') === 0) {
+      if (!currentStation) { currentMode = ""; continue; }
+      currentMode = line.replace('### ', '').trim().toLowerCase();
+      // Reuse an existing mode so the same heading can be split into
+      // several blocks (e.g. one block per line being merged).
+      if (!currentStation.modes[currentMode]) {
+        currentStation.modes[currentMode] = { trains: [], color: null };
+      }
+    } else if (line.indexOf('#### ') === 0) {
+      var color = parseHexColor(line.replace('#### ', '').trim());
+      if (color !== null && currentStation && currentMode && currentStation.modes[currentMode]) {
+        currentStation.modes[currentMode].color = color;
+      }
+    } else if (line.indexOf('## ') === 0) {
+      if (currentStation) {
+        var icon = parseInt(line.replace('## ', '').trim(), 10);
+        currentStation.icon = (icon >= 0 && icon <= 15) ? icon : 1;
+      }
     } else if (line.indexOf('# ') === 0) {
       currentStation = { name: line.replace('# ', '').trim(), icon: 1, modes: {} };
+      currentMode = "";
       stations.push(currentStation);
-    } else if (line.indexOf('## ') === 0) {
-      if (currentStation) currentStation.icon = parseInt(line.replace('## ', '').trim());
-    } else if (line.indexOf('### ') === 0) {
-      currentMode = line.replace('### ', '').trim().toLowerCase();
-      currentStation.modes[currentMode] = { trains: [], color: null };
-      currentHighlightColor = null;
-    } else if (line.indexOf('#### ') === 0) {
-      var colorStr = line.replace('#### ', '').trim();
-      currentHighlightColor = parseInt(colorStr, 16);
-      if (currentStation && currentMode) {
-        currentStation.modes[currentMode].color = currentHighlightColor;
-      }
-    } else if (line.indexOf('- ') === 0 && currentStation && currentMode) {
+    } else if (line.indexOf('- ') === 0 && currentStation && currentMode && currentStation.modes[currentMode]) {
       var parts = line.replace('- ', '').split(',');
       if (parts.length >= 2) {
-        var timePart = parts[0].trim().split(':');
-        var h = parseInt(timePart[0]); if (h < 4) h += 24;
+        var timeMatch = parts[0].trim().match(/^(\d{1,2}):(\d{2})$/);
+        if (!timeMatch) continue;
+        var h = parseInt(timeMatch[1], 10);
+        var min = parseInt(timeMatch[2], 10);
+        // Service day runs 04:00-27:59; 00:00-03:59 mean 24:00-27:59.
+        if (h > 27 || min > 59) continue;
+        if (h < 4) h += 24;
+        var typeColor = parseHexColor(parts[4] ? parts[4].trim() : '');
+        var typeBgColor = parseHexColor(parts[5] ? parts[5].trim() : '');
         currentStation.modes[currentMode].trains.push({
-          hour: h, 
-          min: parseInt(timePart[1]),
-          dest: parts[1] ? parts[1].trim() : "", 
-          type: parts[2] ? parts[2].trim() : "", 
+          hour: h,
+          min: min,
+          dest: parts[1] ? parts[1].trim() : "",
+          type: parts[2] ? parts[2].trim() : "",
           note1: parts[3] ? parts[3].trim() : "",
-          typeColor: parts[4] ? parts[4].trim() : "000000",
-          typeBgColor: parts[5] ? parts[5].trim() : "FFFFFF"
+          typeColor: (typeColor !== null) ? typeColor : 0x000000,
+          typeBgColor: (typeBgColor !== null) ? typeBgColor : 0xFFFFFF
         });
       }
     }
@@ -261,16 +409,14 @@ function parseMarkdown(text, range, settings) {
 
   var now = new Date();
   var day = now.getDay();
-  var hour = now.getHours();
-  if (hour < 4) { now.setDate(now.getDate() - 1); day = now.getDay(); hour += 24; }
-  var nowTotalMin = hour * 60 + now.getMinutes();
+  if (now.getHours() < 4) { now.setDate(now.getDate() - 1); day = now.getDay(); }
   var todayStr = getTodayString();
+  parsedServiceDate = todayStr;
   var isSpecialHoliday = (specialDates.indexOf(todayStr) !== -1);
   var isSpecialSaturday = (specialSaturdays.indexOf(todayStr) !== -1);
 
   for (var s = 0; s < stations.length; s++) {
     var st = stations[s];
-    
     var selectedData = null;
 
     if (isHoliday || isSpecialHoliday || day === 0) {
@@ -290,40 +436,129 @@ function parseMarkdown(text, range, settings) {
     } else {
       selectedData = st.modes["weekday"];
     }
-    
-    st.highlightColor = (selectedData) ? selectedData.color : null;
-    st.trains = (selectedData) ? selectedData.trains.filter(function(t) {
-      var tMin = t.hour * 60 + t.min;
-      return (tMin >= (nowTotalMin - 5) && tMin <= (nowTotalMin + range));
-    }) : [];
 
-    var max = parseInt(settings.KEY_MAX_TRAINS) || 15;
-    if (st.trains.length > max) st.trains = st.trains.slice(0, max);
-    if (st.trains.length === 0 && selectedData) {
-      var nextOne = selectedData.trains.find(function(t) { return (t.hour * 60 + t.min) >= nowTotalMin; });
-      if (nextOne) st.trains.push(nextOne);
-    }
-    st.trains.sort(function(a, b) { return (a.hour * 60 + a.min) - (b.hour * 60 + b.min); });
+    st.highlightColor = (selectedData) ? selectedData.color : null;
+    // Keep the full sorted list; the visible window is derived from it
+    // and can be recomputed as time passes without refetching.
+    st.allTrains = (selectedData) ? selectedData.trains.slice() : [];
+    st.allTrains.sort(function(a, b) { return (a.hour * 60 + a.min) - (b.hour * 60 + b.min); });
+    applyWindow(st);
   }
 }
 
+// Visible trains: from 5 minutes ago to lastRange minutes ahead, at most
+// lastMaxTrains. Sorting happens before slicing (in parseMarkdown), so
+// merging several lines in any file order keeps the earliest trains.
+function applyWindow(st) {
+  var nowTotalMin = serviceNow().totalMin;
+  var all = st.allTrains || [];
+  st.trains = all.filter(function(t) {
+    var tMin = t.hour * 60 + t.min;
+    return (tMin >= (nowTotalMin - 5) && tMin <= (nowTotalMin + lastRange));
+  }).slice(0, lastMaxTrains);
+
+  if (st.trains.length === 0) {
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].hour * 60 + all[i].min >= nowTotalMin) {
+        st.trains.push(all[i]);
+        break;
+      }
+    }
+  }
+}
+
+function refreshWindows() {
+  if (!stations || stations.length === 0) return;
+
+  // Service day rolled over (04:00): weekday/holiday selection may change.
+  if (parsedServiceDate && getTodayString() !== parsedServiceDate) {
+    fetchTrainData(false);
+    return;
+  }
+
+  clampIndices();
+  var before = currentTrain();
+  var beforeKey = trainKey(before);
+  var nowSec = serviceNow().totalSec;
+
+  for (var s = 0; s < stations.length; s++) applyWindow(stations[s]);
+
+  var st = stations[currentStationIdx];
+  var departedLongAgo = before && !userBrowsed &&
+    (nowSec - (before.hour * 3600 + before.min * 60) > 180);
+
+  if (departedLongAgo) {
+    // Advance to the next train that has not departed yet.
+    var nextIdx = -1;
+    for (var i = 0; i < st.trains.length; i++) {
+      if (st.trains[i].hour * 3600 + st.trains[i].min * 60 > nowSec) { nextIdx = i; break; }
+    }
+    if (nextIdx !== -1) currentTrainIdx = nextIdx;
+    else findNearestTrain();
+  } else if (before) {
+    var keptIdx = -1;
+    for (var j = 0; j < st.trains.length; j++) {
+      if (trainKey(st.trains[j]) === beforeKey) { keptIdx = j; break; }
+    }
+    if (keptIdx !== -1) currentTrainIdx = keptIdx;
+    else findNearestTrain();
+  } else {
+    findNearestTrain();
+  }
+
+  if (trainKey(currentTrain()) !== beforeKey) sendToPebble();
+}
+
 function findNearestTrain() {
-  var now = new Date();
-  var hour = now.getHours(); if (hour < 4) hour += 24;
-  var nowTotalMin = hour * 60 + now.getMinutes();
+  if (!stations || stations.length === 0) { currentTrainIdx = 0; return; }
+  clampIndices();
+  var nowTotalMin = serviceNow().totalMin;
   var currentTrains = stations[currentStationIdx].trains;
   if (!currentTrains || currentTrains.length === 0) { currentTrainIdx = 0; return; }
-  var foundIdx = currentTrains.findIndex(function(t) { return (t.hour * 60 + t.min) >= nowTotalMin; });
+  var foundIdx = -1;
+  for (var i = 0; i < currentTrains.length; i++) {
+    if (currentTrains[i].hour * 60 + currentTrains[i].min >= nowTotalMin) { foundIdx = i; break; }
+  }
   currentTrainIdx = (foundIdx !== -1) ? foundIdx : currentTrains.length - 1;
 }
 
 function parseColor(val) {
-  if (typeof val === 'number') return val;
-  if (typeof val === 'string') return parseInt(val.replace(/^0x/i, ''), 16) || 0;
+  if (typeof val === 'number' && !isNaN(val)) return val;
+  if (typeof val === 'string') {
+    var color = parseHexColor(val);
+    if (color !== null) return color;
+    var n = parseInt(val.replace(/^0x/i, ''), 16);
+    return isNaN(n) ? 0 : n;
+  }
   return 0;
 }
 
+// Truncate to a UTF-8 byte budget without splitting a character, so the
+// watch buffers (station/type 64B, dest/note 128B) never see broken UTF-8
+// and the whole AppMessage stays well under the 512B inbox.
+function truncateUtf8(text, maxBytes) {
+  text = String(text || '');
+  var bytes = 0;
+  var out = '';
+  for (var i = 0; i < text.length; i++) {
+    var code = text.charCodeAt(i);
+    var charBytes;
+    var charLen = 1;
+    if (code < 0x80) charBytes = 1;
+    else if (code < 0x800) charBytes = 2;
+    else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+      charBytes = 4; charLen = 2; // surrogate pair
+    } else charBytes = 3;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    out += text.substr(i, charLen);
+    i += charLen - 1;
+  }
+  return out;
+}
+
 function sendToPebble() {
+  clampIndices();
   var st = stations[currentStationIdx];
   if (!st) return;
   var settings = JSON.parse(localStorage.getItem('clay-settings') || '{}');
@@ -337,35 +572,42 @@ function sendToPebble() {
     : parseColor(settings.KEY_HIGHLIGHT_COLOR);
 
   var dict = {
-    'KEY_STATION': st.name,
+    'KEY_STATION': truncateUtf8(st.name, 60),
     'KEY_ICON': st.icon,
     'KEY_HIGHLIGHT_COLOR': highlightColor
   };
 
   if (train) {
     if (platform === 'emery' || platform === 'gabbro') {
-      dict['KEY_TYPE_TEXT'] = train.type || "";
-      dict['KEY_DEST'] = train.dest || "";
-      dict['KEY_TYPE_COLOR'] = parseInt(train.typeColor, 16);
-      dict['KEY_TYPE_BG_COLOR'] = parseInt(train.typeBgColor, 16);
+      dict['KEY_TYPE_TEXT'] = truncateUtf8(train.type || "", 60);
+      dict['KEY_DEST'] = truncateUtf8(train.dest || "", 120);
+      dict['KEY_TYPE_COLOR'] = train.typeColor;
+      dict['KEY_TYPE_BG_COLOR'] = train.typeBgColor;
     } else {
-      dict['KEY_DEST'] = (train.type ? train.type + " / " : "") + train.dest;
+      dict['KEY_DEST'] = truncateUtf8((train.type ? train.type + " / " : "") + train.dest, 120);
     }
-    
+
     dict['KEY_HOUR'] = train.hour;
     dict['KEY_MIN'] = train.min;
-    dict['KEY_NOTE1'] = train.note1 || "";
+    dict['KEY_NOTE1'] = truncateUtf8(train.note1 || "", 120);
   } else {
     dict['KEY_DEST'] = "";
     dict['KEY_HOUR'] = -1;
     dict['KEY_MIN'] = 0;
     dict['KEY_NOTE1'] = "";
-    if (platform === 'emery' || platform === 'gabbro') {
-        dict['KEY_TYPE_TEXT'] = "";
-        dict['KEY_TYPE_COLOR'] = 0xFFFFFF;
-        dict['KEY_TYPE_BG_COLOR'] = 0x000000;
-    }
+    dict['KEY_TYPE_TEXT'] = "";
+    dict['KEY_TYPE_COLOR'] = 0x000000;
+    dict['KEY_TYPE_BG_COLOR'] = 0xFFFFFF;
   }
 
-  Pebble.sendAppMessage(dict, function(e) { console.log('Sent'); }, function(e) { console.log('Failed'); });
+  Pebble.sendAppMessage(dict, function(e) {
+    console.log('Sent');
+  }, function(e) {
+    console.log('Failed, retrying once');
+    setTimeout(function() {
+      Pebble.sendAppMessage(dict, function(e2) {}, function(e2) {
+        console.log('Failed again');
+      });
+    }, 500);
+  });
 }
