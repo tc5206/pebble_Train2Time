@@ -15,17 +15,30 @@ static GColor s_highlight_text_color;
 static int s_target_hour = 0;
 static int s_target_min = 0;
 static bool s_data_received = false;
+static bool s_has_train = false;
+static bool s_is_error = false;
+static int s_icon_id = -1;
+static int s_last_shown_minute = -1;
 
 static bool s_vibrated_3min = false;
 static bool s_vibrated_1min = false;
 static bool s_vibrated_0min = false;
 
+#if !defined(PBL_BW)
 static bool is_dark_color(GColor color) {
-#if defined(PBL_BW)
-  return gcolor_equal(color, GColorBlack);
-#else
   return (color.r * 3 + color.g * 10 + color.b * 1) < 7;
+}
 #endif
+
+// Drop a trailing incomplete UTF-8 sequence left by strncpy truncation.
+static void trim_utf8_tail(char *text) {
+  int len = strlen(text);
+  int i = len - 1;
+  while (i >= 0 && ((unsigned char)text[i] & 0xC0) == 0x80) i--;
+  if (i < 0) return;
+  unsigned char lead = (unsigned char)text[i];
+  int expected = (lead < 0x80) ? 1 : (lead < 0xE0) ? 2 : (lead < 0xF0) ? 3 : 4;
+  if (len - i < expected) text[i] = '\0';
 }
 
 static const uint32_t S_ICON_IDS[] = {
@@ -55,11 +68,15 @@ static void replace_newline(char *text) {
   }
 }
 
+static void show_toast(const char *text);
+
 static void request_train(int key) {
   DictionaryIterator *iter;
-  if (app_message_outbox_begin(&iter) == APP_MSG_OK) {
-    dict_write_uint8(iter, key, 1);
+  if (app_message_outbox_begin(&iter) == APP_MSG_OK &&
+      dict_write_uint8(iter, key, 1) == DICT_OK) {
     app_message_outbox_send();
+  } else {
+    show_toast("No phone");
   }
 }
 
@@ -83,52 +100,70 @@ static void show_toast(const char *text) {
 static void update_time() {
   time_t temp = time(NULL);
   struct tm *tick_time = localtime(&temp);
+  int minute_of_day = tick_time->tm_hour * 60 + tick_time->tm_min;
+  if (minute_of_day == s_last_shown_minute) return;
+  s_last_shown_minute = minute_of_day;
   static char s_buffer[8];
   strftime(s_buffer, sizeof(s_buffer), "%H:%M", tick_time);
   text_layer_set_text(s_time_layer, s_buffer);
 }
 
 static void update_countdown() {
-  if (!s_data_received) {
-    text_layer_set_text(s_countdown_layer, "Loading");
-    return;
-  }
-  time_t now = time(NULL);
-  struct tm *t = localtime(&now);
-  int hour = t->tm_hour; if (hour < 4) hour += 24;
-  int now_sec = hour * 3600 + t->tm_min * 60 + t->tm_sec;
-  int train_sec = s_target_hour * 3600 + s_target_min * 60;
-  int diff = now_sec - train_sec;
   static char s_count_buf[16];
+  static char s_last_count_buf[16] = "";
+  static int s_last_blink = -1;
+  int blink = 0;
 
-  text_layer_set_text_color(s_countdown_layer, GColorBlack);
-  text_layer_set_background_color(s_countdown_layer, GColorClear);
-
-  if (diff < 0) {
-    int d = -diff;
-    snprintf(s_count_buf, sizeof(s_count_buf), "%02d:%02d", d / 60, d % 60);
-
-    if (d <= 180 && !s_vibrated_3min) {
-      vibes_short_pulse();
-      s_vibrated_3min = true;
-    }
-    if (d <= 60 && !s_vibrated_1min) {
-      vibes_short_pulse();
-      s_vibrated_1min = true;
-    }
-  } else if (diff <= 180) {
-    if (diff <= 2 && !s_vibrated_0min) {
-      vibes_double_pulse();
-      s_vibrated_0min = true;
-    }
-
-    snprintf(s_count_buf, sizeof(s_count_buf), "%02d:%02d", diff / 60, diff % 60);
-    if (t->tm_sec % 2 == 0) {
-      text_layer_set_text_color(s_countdown_layer, s_highlight_text_color);
-      text_layer_set_background_color(s_countdown_layer, s_highlight_bg_color);
-    }
+  if (!s_data_received) {
+    snprintf(s_count_buf, sizeof(s_count_buf), "Loading");
+  } else if (s_is_error) {
+    snprintf(s_count_buf, sizeof(s_count_buf), "Error");
+  } else if (!s_has_train) {
+    snprintf(s_count_buf, sizeof(s_count_buf), "No trains");
   } else {
-    snprintf(s_count_buf, sizeof(s_count_buf), "Departed");
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    int hour = t->tm_hour; if (hour < 4) hour += 24;
+    int now_sec = hour * 3600 + t->tm_min * 60 + t->tm_sec;
+    int train_sec = s_target_hour * 3600 + s_target_min * 60;
+    int diff = now_sec - train_sec;
+
+    if (diff < 0) {
+      int d = -diff;
+      snprintf(s_count_buf, sizeof(s_count_buf), "%02d:%02d", d / 60, d % 60);
+
+      if (d <= 180 && !s_vibrated_3min) {
+        vibes_short_pulse();
+        s_vibrated_3min = true;
+      }
+      if (d <= 60 && !s_vibrated_1min) {
+        vibes_short_pulse();
+        s_vibrated_1min = true;
+      }
+    } else if (diff <= 180) {
+      if (diff <= 2 && !s_vibrated_0min) {
+        vibes_double_pulse();
+        s_vibrated_0min = true;
+      }
+
+      snprintf(s_count_buf, sizeof(s_count_buf), "%02d:%02d", diff / 60, diff % 60);
+      blink = (t->tm_sec % 2 == 0) ? 1 : 0;
+    } else {
+      snprintf(s_count_buf, sizeof(s_count_buf), "Departed");
+    }
+  }
+
+  if (strcmp(s_count_buf, s_last_count_buf) == 0 && blink == s_last_blink) return;
+  strncpy(s_last_count_buf, s_count_buf, sizeof(s_last_count_buf) - 1);
+  s_last_count_buf[sizeof(s_last_count_buf) - 1] = '\0';
+  s_last_blink = blink;
+
+  if (blink) {
+    text_layer_set_text_color(s_countdown_layer, s_highlight_text_color);
+    text_layer_set_background_color(s_countdown_layer, s_highlight_bg_color);
+  } else {
+    text_layer_set_text_color(s_countdown_layer, GColorBlack);
+    text_layer_set_background_color(s_countdown_layer, GColorClear);
   }
   text_layer_set_text(s_countdown_layer, s_count_buf);
 }
@@ -164,11 +199,18 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
   if (tl_res_t) {
     if (tl_res_t->value->int32 == 1) {
       show_toast("Added Pin!");
+    } else if (tl_res_t->value->int32 == 2) {
+      show_toast("Departed");
     } else {
       show_toast("Failed Pin");
     }
     return;
   }
+
+  // Ignore messages that are not train data (e.g. Clay settings sent when
+  // the config page closes); they must not clear the type display or
+  // reset the vibration flags.
+  if (!hr_t) return;
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
   Tuple *tc_t = dict_find(iterator, MESSAGE_KEY_KEY_TYPE_COLOR);
@@ -180,12 +222,14 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
   if (st_t) {
     strncpy(s_st_buf, st_t->value->cstring, sizeof(s_st_buf) - 1);
     s_st_buf[sizeof(s_st_buf)-1] = '\0';
+    trim_utf8_tail(s_st_buf);
     text_layer_set_text(s_station_layer, s_st_buf);
   }
 
   if (ty_t) {
     strncpy(s_ty_buf, ty_t->value->cstring, sizeof(s_ty_buf) - 1);
     s_ty_buf[sizeof(s_ty_buf)-1] = '\0';
+    trim_utf8_tail(s_ty_buf);
   } else {
     s_ty_buf[0] = '\0';
   }
@@ -194,6 +238,7 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
   if (de_t) {
     strncpy(s_de_buf, de_t->value->cstring, sizeof(s_de_buf) - 1);
     s_de_buf[sizeof(s_de_buf)-1] = '\0';
+    trim_utf8_tail(s_de_buf);
     text_layer_set_text(s_dest_layer, s_de_buf);
   }
 
@@ -210,6 +255,7 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
   if (n1_t) {
     strncpy(s_n1_buf, n1_t->value->cstring, sizeof(s_n1_buf) - 1);
     s_n1_buf[sizeof(s_n1_buf)-1] = '\0';
+    trim_utf8_tail(s_n1_buf);
     replace_newline(s_n1_buf);
     text_layer_set_text(s_note1_layer, s_n1_buf);
   }
@@ -224,24 +270,48 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
 #endif
   }
 
+  int prev_target = s_has_train ? s_target_hour * 60 + s_target_min : -1;
+  s_is_error = false;
   bool has_train = true;
-  if (hr_t) {
-    s_target_hour = (int)hr_t->value->int32;
-    if (s_target_hour == -1) has_train = false;
-    else if (s_target_hour >= 0 && s_target_hour < 4) s_target_hour += 24;
-  }
+  s_target_hour = (int)hr_t->value->int32;
+  if (s_target_hour == -2) { has_train = false; s_is_error = true; }
+  else if (s_target_hour == -1) has_train = false;
+  else if (s_target_hour >= 0 && s_target_hour < 4) s_target_hour += 24;
   if (mn_t) s_target_min = (int)mn_t->value->int32;
+  s_has_train = has_train;
 
-  s_vibrated_3min = false;
-  s_vibrated_1min = false;
-  s_vibrated_0min = false;
+  // Initialise vibration flags from the remaining time so switching to a
+  // train that is already inside a threshold does not fire several
+  // alerts in the same second. A newly selected train departing within
+  // a minute still gets a single pulse.
+  s_vibrated_3min = true;
+  s_vibrated_1min = true;
+  s_vibrated_0min = true;
+  if (has_train) {
+    time_t now_t = time(NULL);
+    struct tm *nt = localtime(&now_t);
+    int nhour = nt->tm_hour; if (nhour < 4) nhour += 24;
+    int remaining = (s_target_hour * 3600 + s_target_min * 60) -
+                    (nhour * 3600 + nt->tm_min * 60 + nt->tm_sec);
+    s_vibrated_3min = (remaining <= 180);
+    s_vibrated_1min = (remaining <= 60);
+    s_vibrated_0min = (remaining < 0);
+    if (remaining > 0 && remaining <= 60 &&
+        prev_target != s_target_hour * 60 + s_target_min) {
+      vibes_short_pulse();
+    }
+  }
 
   if (ic_t) {
     int icon_id = (int)ic_t->value->int32;
-    if (s_icon_bitmap) gbitmap_destroy(s_icon_bitmap);
-    uint32_t res_id = (icon_id >= 0 && icon_id < (int)ARRAY_LENGTH(S_ICON_IDS)) ? S_ICON_IDS[icon_id] : RESOURCE_ID_IMAGE_ICON_15;
-    s_icon_bitmap = gbitmap_create_with_resource(res_id);
-    bitmap_layer_set_bitmap(s_icon_layer, s_icon_bitmap);
+    if (icon_id < 0 || icon_id >= (int)ARRAY_LENGTH(S_ICON_IDS)) icon_id = 15;
+    if (icon_id != s_icon_id || !s_icon_bitmap) {
+      bitmap_layer_set_bitmap(s_icon_layer, NULL);
+      if (s_icon_bitmap) gbitmap_destroy(s_icon_bitmap);
+      s_icon_bitmap = gbitmap_create_with_resource(S_ICON_IDS[icon_id]);
+      s_icon_id = s_icon_bitmap ? icon_id : -1;
+      bitmap_layer_set_bitmap(s_icon_layer, s_icon_bitmap);
+    }
   }
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
@@ -256,7 +326,6 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     text_layer_set_text(s_depart_layer, s_dep_buf);
   } else {
     text_layer_set_text(s_depart_layer, "");
-    text_layer_set_text(s_countdown_layer, "Departed");
   }
 
   Layer *root = window_get_root_layer(s_main_window);
@@ -288,26 +357,15 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
 }
 
 static void center_long_click_handler(ClickRecognizerRef recognizer, void *context) {
-  s_data_received = false;
-  
-  text_layer_set_text(s_station_layer, "");
-  text_layer_set_text(s_type_layer, "");
-  text_layer_set_text(s_dest_layer, "");
-  text_layer_set_text(s_depart_layer, "");
-  text_layer_set_text(s_note1_layer, "");
-  
-  if (s_icon_bitmap) {
-    gbitmap_destroy(s_icon_bitmap);
-    s_icon_bitmap = NULL;
-  }
-  bitmap_layer_set_bitmap(s_icon_layer, NULL);
-  
-  update_countdown();
-  
+  // Keep the current display until the new slot's data arrives, so a
+  // failed fetch does not leave a blank screen.
+  show_toast("Loading...");
   DictionaryIterator *iter;
-  if (app_message_outbox_begin(&iter) == APP_MSG_OK) {
-    dict_write_uint8(iter, MESSAGE_KEY_REQUEST_TOGGLE_URL, 1); 
+  if (app_message_outbox_begin(&iter) == APP_MSG_OK &&
+      dict_write_uint8(iter, MESSAGE_KEY_REQUEST_TOGGLE_URL, 1) == DICT_OK) {
     app_message_outbox_send();
+  } else {
+    show_toast("No phone");
   }
 }
 
@@ -394,12 +452,17 @@ static void main_window_unload(Window *window) {
   if (s_icon_bitmap) { gbitmap_destroy(s_icon_bitmap); s_icon_bitmap = NULL; }
 }
 
+static void outbox_failed_callback(DictionaryIterator *iterator, AppMessageResult reason, void *context) {
+  show_toast("No phone");
+}
+
 static void init() {
   s_main_window = window_create();
   window_set_window_handlers(s_main_window, (WindowHandlers) {.load = main_window_load, .unload = main_window_unload});
   window_stack_push(s_main_window, true);
   window_set_click_config_provider(s_main_window, click_config_provider);
   app_message_register_inbox_received(inbox_received_callback);
+  app_message_register_outbox_failed(outbox_failed_callback);
   app_message_open(512, 128);
   tick_timer_service_subscribe(SECOND_UNIT, tick_handler);
 
