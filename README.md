@@ -87,7 +87,7 @@ This is meant for cases like the New Year holidays, where one operator runs a ho
 
 * **Language**: C
 
-* **AI Assistance**: Developed with the help of Gemini.
+* **AI Assistance**: Developed with the help of Gemini and Muse.
 
 ## Acknowledgments
 
