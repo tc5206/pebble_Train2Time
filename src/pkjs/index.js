@@ -6,8 +6,10 @@ var stations = [];
 var currentStationIdx = 0;
 var currentTrainIdx = 0;
 var isHoliday = false;
-var specialDates = [];
-var specialSaturdays = [];
+// File-wide special-date overrides: { 'YYYY-MM-DD': 'weekday'|'saturday'|'holiday' }.
+// @HOLIDAY/@SATURDAY/@WEEKDAY lines before the first station apply to the
+// whole file; inside a station block they apply to that station only.
+var specialDates = {};
 
 // State for keeping the displayed list fresh while the app stays open.
 var lastRange = 30;
@@ -341,7 +343,7 @@ function parseMarkdown(text, range, settings) {
 
   var lines = String(text || '').split('\n');
   stations = [];
-  specialDates = []; specialSaturdays = [];
+  specialDates = {};
   var currentStation = null;
   var currentMode = "";
 
@@ -354,12 +356,20 @@ function parseMarkdown(text, range, settings) {
     if (commentIdx !== -1) line = line.substring(0, commentIdx).trim();
     if (!line) continue;
 
-    if (line.indexOf('@HOLIDAY:') === 0 || line.indexOf('@HOLIDAYDAY:') === 0) {
+    var specialMatch = line.match(/^@(HOLIDAYDAY|HOLIDAY|SATURDAY|WEEKDAY)\s*:/i);
+    if (specialMatch) {
       // @HOLIDAYDAY is accepted as an alias: it appeared in the store
       // description sample, so data copied from there keeps working.
-      specialDates = specialDates.concat(parseDateList(line.substring(line.indexOf(':') + 1)));
-    } else if (line.indexOf('@SATURDAY:') === 0) {
-      specialSaturdays = specialSaturdays.concat(parseDateList(line.substring(line.indexOf(':') + 1)));
+      // Case-insensitive. Before the first station the line applies to the
+      // whole file; inside a station block, to that station only. For the
+      // same date, the last line written wins.
+      var specialMode = specialMatch[1].toLowerCase();
+      if (specialMode === 'holidayday') specialMode = 'holiday';
+      var specialTarget = currentStation ? currentStation.specialDates : specialDates;
+      var specialList = parseDateList(line.substring(line.indexOf(':') + 1));
+      for (var d = 0; d < specialList.length; d++) {
+        specialTarget[specialList[d]] = specialMode;
+      }
     } else if (line.indexOf('### ') === 0) {
       if (!currentStation) { currentMode = ""; continue; }
       currentMode = line.replace('### ', '').trim().toLowerCase();
@@ -379,7 +389,7 @@ function parseMarkdown(text, range, settings) {
         currentStation.icon = (icon >= 0 && icon <= 15) ? icon : 1;
       }
     } else if (line.indexOf('# ') === 0) {
-      currentStation = { name: line.replace('# ', '').trim(), icon: 1, modes: {} };
+      currentStation = { name: line.replace('# ', '').trim(), icon: 1, modes: {}, specialDates: {} };
       currentMode = "";
       stations.push(currentStation);
     } else if (line.indexOf('- ') === 0 && currentStation && currentMode && currentStation.modes[currentMode]) {
@@ -412,20 +422,22 @@ function parseMarkdown(text, range, settings) {
   if (now.getHours() < 4) { now.setDate(now.getDate() - 1); day = now.getDay(); }
   var todayStr = getTodayString();
   parsedServiceDate = todayStr;
-  var isSpecialHoliday = (specialDates.indexOf(todayStr) !== -1);
-  var isSpecialSaturday = (specialSaturdays.indexOf(todayStr) !== -1);
-
   for (var s = 0; s < stations.length; s++) {
     var st = stations[s];
+    // Station-specific override wins over the file-wide one; either wins
+    // over the calendar (and the holiday API).
+    var forcedMode = st.specialDates[todayStr] || specialDates[todayStr] || null;
     var selectedData = null;
 
-    if (isHoliday || isSpecialHoliday || day === 0) {
+    if (forcedMode === 'weekday') {
+      selectedData = st.modes["weekday"];
+    } else if (forcedMode === 'holiday' || (!forcedMode && (isHoliday || day === 0))) {
       if (st.modes["holiday"] && st.modes["holiday"].trains.length > 0) {
         selectedData = st.modes["holiday"];
       } else {
         selectedData = st.modes["weekday"];
       }
-    } else if (isSpecialSaturday || day === 6) {
+    } else if (forcedMode === 'saturday' || (!forcedMode && day === 6)) {
       if (st.modes["saturday"] && st.modes["saturday"].trains.length > 0) {
         selectedData = st.modes["saturday"];
       } else if (st.modes["holiday"] && st.modes["holiday"].trains.length > 0) {
