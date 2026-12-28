@@ -2,7 +2,7 @@
 
 A customizable train departure countdown application for Pebble smartwatches, developed using **CloudPebble** and **C**.
 
-This project, including the source code and this documentation, was generated and assisted by **Gemini (AI)**.
+This project, including the source code and this documentation, was generated and assisted by **Gemini (AI)** and **Muse**.
 
 ## Overview
 
